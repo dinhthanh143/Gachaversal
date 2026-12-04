@@ -5,6 +5,7 @@ const {
   ButtonStyle,
   ComponentType,
 } = require("discord.js");
+const mongoose = require("mongoose");
 const { Trade, UserContainer, Cards, Inventory } = require("../db");
 const {
   isUserTrading,
@@ -169,104 +170,107 @@ async function updateTradeDashboardMessage(message, tradeDoc) {
 }
 
 // ==========================================
-// 2. CORE LOGIC: EXECUTE SWAP (DB ALIGNED)
+// 2. CORE LOGIC: EXECUTE SWAP (TRANSACTIONAL)
 // ==========================================
-async function executeTradeSwap(trade) {
-  // 1. Fetch Users first (Need them for Gold AND un-equipping logic)
-  const senderUser = await UserContainer.findOne({ userId: trade.senderId });
-  const receiverUser = await UserContainer.findOne({ userId: trade.receiverId });
+async function executeTradeSwap(tradeId) {
+  const session = await mongoose.startSession();
+  let executedTrade = null;
 
-  // Helper to safely compare ObjectIds
-  const isEquipped = (user, cardId) => 
-    user.selectedCard && user.selectedCard.toString() === cardId.toString();
+  try {
+    await session.withTransaction(async () => {
+      // Atomically claim & delete the confirmed trade so concurrent confirms cannot double-execute
+      const trade = await Trade.findOneAndDelete({
+        _id: tradeId,
+        "offers.sender.confirmed": true,
+        "offers.receiver.confirmed": true,
+      }).session(session);
 
-  // -------------------------------------------------
-  // A. Process Sender's Cards (Giving to Receiver)
-  // -------------------------------------------------
-  if (trade.offers.sender.cards.length > 0) {
-    for (const cardId of trade.offers.sender.cards) {
-      const card = await Cards.findById(cardId);
-      if (card) {
-        // 1. Check if Sender had this equipped. If so, unequip it.
-        if (senderUser && isEquipped(senderUser, card._id)) {
-          senderUser.selectedCard = null;
+      if (!trade) {
+        return;
+      }
+
+      const senderUser = await UserContainer.findOne({ userId: trade.senderId }).session(session);
+      const receiverUser = await UserContainer.findOne({ userId: trade.receiverId }).session(session);
+      if (!senderUser || !receiverUser) {
+        throw new Error("Trade participant profile not found.");
+      }
+
+      // Verify gold balances inside transaction
+      if (senderUser.gold < (trade.offers.sender.gold || 0)) {
+        throw new Error("Sender has insufficient gold.");
+      }
+      if (receiverUser.gold < (trade.offers.receiver.gold || 0)) {
+        throw new Error("Receiver has insufficient gold.");
+      }
+
+      const isEquipped = (user, cardId) =>
+        user.selectedCard && user.selectedCard.toString() === cardId.toString();
+
+      const transferCards = async (cardIds, fromId, toId, fromUser) => {
+        if (!cardIds || cardIds.length === 0) return;
+        for (const cardId of cardIds) {
+          const card = await Cards.findById(cardId).session(session);
+          if (!card || card.ownerId !== fromId) {
+            throw new Error(`Card ${cardId} is no longer owned by ${fromId}.`);
+          }
+          if (fromUser && isEquipped(fromUser, card._id)) {
+            fromUser.selectedCard = null;
+          }
+          const newUid = await getNextUid(toId, session);
+          card.ownerId = toId;
+          card.uid = newUid;
+          card.fav = false;
+          await card.save({ session });
+        }
+      };
+
+      await transferCards(trade.offers.sender.cards, trade.senderId, trade.receiverId, senderUser);
+      await transferCards(trade.offers.receiver.cards, trade.receiverId, trade.senderId, receiverUser);
+
+      const processItems = async (sourceId, targetId, items) => {
+        if (!items || items.length === 0) return;
+        const sourceInv = await Inventory.findOne({ userId: sourceId }).session(session);
+        if (!sourceInv) {
+          throw new Error(`Source inventory missing for ${sourceId}.`);
+        }
+        let targetInv = await Inventory.findOne({ userId: targetId }).session(session);
+        if (!targetInv) {
+          targetInv = new Inventory({ userId: targetId, items: [] });
         }
 
-        // 2. Transfer ownership
-        const newUid = await getNextUid(trade.receiverId);
-        card.ownerId = trade.receiverId;
-        card.uid = newUid; 
-        card.fav = false; 
-        // REMOVED: card.selectedCard = null (Doesn't exist on Card schema)
-        
-        await card.save();
-      }
-    }
-  }
+        for (const item of items) {
+          const sItem = sourceInv.items.find((i) => i.itemId === item.itemId);
+          if (!sItem || sItem.amount < item.amount) {
+            throw new Error(`Insufficient ${item.itemId} for ${sourceId}.`);
+          }
+          sItem.amount -= item.amount;
 
-  // -------------------------------------------------
-  // B. Process Receiver's Cards (Giving to Sender)
-  // -------------------------------------------------
-  if (trade.offers.receiver.cards.length > 0) {
-    for (const cardId of trade.offers.receiver.cards) {
-      const card = await Cards.findById(cardId);
-      if (card) {
-        // 1. Check if Receiver had this equipped. If so, unequip it.
-        if (receiverUser && isEquipped(receiverUser, card._id)) {
-          receiverUser.selectedCard = null;
+          const tItem = targetInv.items.find((i) => i.itemId === item.itemId);
+          if (tItem) tItem.amount += item.amount;
+          else targetInv.items.push({ itemId: item.itemId, amount: item.amount });
         }
+        await sourceInv.save({ session });
+        await targetInv.save({ session });
+      };
 
-        // 2. Transfer ownership
-        const newUid = await getNextUid(trade.senderId);
-        card.ownerId = trade.senderId;
-        card.uid = newUid;
-        card.fav = false; 
-        
-        await card.save();
+      await processItems(trade.senderId, trade.receiverId, trade.offers.sender.items);
+      await processItems(trade.receiverId, trade.senderId, trade.offers.receiver.items);
+
+      if (trade.offers.sender.gold > 0 || trade.offers.receiver.gold > 0) {
+        senderUser.gold = senderUser.gold - trade.offers.sender.gold + trade.offers.receiver.gold;
+        receiverUser.gold = receiverUser.gold - trade.offers.receiver.gold + trade.offers.sender.gold;
       }
-    }
+
+      await senderUser.save({ session });
+      await receiverUser.save({ session });
+
+      executedTrade = trade;
+    });
+  } finally {
+    await session.endSession();
   }
 
-  // -------------------------------------------------
-  // C. Swap Items
-  // -------------------------------------------------
-  const processItems = async (sourceId, targetId, items) => {
-    if (!items || items.length === 0) return;
-    const sourceInv = await Inventory.findOne({ userId: sourceId });
-    let targetInv = await Inventory.findOne({ userId: targetId });
-    if (!targetInv) targetInv = await Inventory.create({ userId: targetId, items: [] });
-
-    for (const item of items) {
-      const sItem = sourceInv.items.find((i) => i.itemId === item.itemId);
-      if (sItem) sItem.amount = Math.max(0, sItem.amount - item.amount);
-      
-      const tItem = targetInv.items.find((i) => i.itemId === item.itemId);
-      if (tItem) tItem.amount += item.amount;
-      else targetInv.items.push({ itemId: item.itemId, amount: item.amount });
-    }
-    await sourceInv.save();
-    await targetInv.save();
-  };
-
-  await processItems(trade.senderId, trade.receiverId, trade.offers.sender.items);
-  await processItems(trade.receiverId, trade.senderId, trade.offers.receiver.items);
-
-  // -------------------------------------------------
-  // D. Swap Gold & Save User Changes
-  // -------------------------------------------------
-  if (trade.offers.sender.gold > 0 || trade.offers.receiver.gold > 0) {
-    // Deduct
-    senderUser.gold -= trade.offers.sender.gold;
-    receiverUser.gold -= trade.offers.receiver.gold;
-
-    // Add
-    senderUser.gold += trade.offers.receiver.gold;
-    receiverUser.gold += trade.offers.sender.gold;
-  }
-
-  // Save the users (This saves Gold changes AND selectedCard changes)
-  if (senderUser) await senderUser.save();
-  if (receiverUser) await receiverUser.save();
+  return executedTrade;
 }
 
 // ==========================================
@@ -714,34 +718,43 @@ async function confirmTrade(message) {
   const trade = await getActiveTrade(userId);
   if (!trade) return message.reply("⚠️ You are not in an active trade.");
   const side = trade.senderId === userId ? "sender" : "receiver";
-  trade.offers[side].confirmed = true;
-  await trade.save();
-  if (trade.offers.sender.confirmed && trade.offers.receiver.confirmed) {
+
+  const updatedTrade =
+    (await Trade.findOneAndUpdate(
+      { _id: trade._id, [`offers.${side}.confirmed`]: false },
+      { $set: { [`offers.${side}.confirmed`]: true } },
+      { new: true }
+    )) || (await Trade.findById(trade._id));
+
+  if (!updatedTrade) return message.reply("⚠️ Trade is no longer active.");
+
+  if (updatedTrade.offers.sender.confirmed && updatedTrade.offers.receiver.confirmed) {
     try {
-      await executeTradeSwap(trade);
-      await Trade.deleteOne({ _id: trade._id });
-      removeUserTrading(trade.senderId);
-      removeUserTrading(trade.receiverId);
+      const executed = await executeTradeSwap(updatedTrade._id);
+      if (!executed) return; // Already executed by concurrent confirmation
+
+      removeUserTrading(executed.senderId);
+      removeUserTrading(executed.receiverId);
       message.reply(
-        `<@${trade.senderId}> has successfully traded with <@${trade.receiverId}>`
+        `<@${executed.senderId}> has successfully traded with <@${executed.receiverId}>`
       );
       const embed = new EmbedBuilder()
         .setColor("#00FF00")
         .setTitle("✅ Trade Completed!")
-        .setDescription(`<@${trade.senderId}> has successfully traded with <@${trade.receiverId}>`);
+        .setDescription(`<@${executed.senderId}> has successfully traded with <@${executed.receiverId}>`);
       try {
-        const channel = await message.client.channels.fetch(trade.channelId);
-        const msg = await channel.messages.fetch(trade.messageId);
+        const channel = await message.client.channels.fetch(executed.channelId);
+        const msg = await channel.messages.fetch(executed.messageId);
         await msg.edit({ embeds: [embed] });
       } catch (e) {
         message.channel.send({ embeds: [embed] });
       }
     } catch (err) {
       console.error(err);
-      return message.channel.send("❌ Critical Error. Contact Admin.");
+      return message.channel.send(`❌ Trade failed: ${err.message}`);
     }
   } else {
-    await updateTradeDashboardMessage(message, trade);
+    await updateTradeDashboardMessage(message, updatedTrade);
     message.delete().catch(() => {});
   }
 }

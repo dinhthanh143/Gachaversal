@@ -2,10 +2,14 @@ const mongoose = require("mongoose");
 
 async function connectDB() {
   try {
-    await mongoose.connect(process.env.MONGO_URL);
+    // Disable buffering so queries fail immediately instead of hanging & crashing
+    mongoose.set("bufferCommands", false);
+    await mongoose.connect(process.env.MONGO_URL, {
+      serverSelectionTimeoutMS: 5000,
+    });
     console.log("Connected to MongoDB");
   } catch (err) {
-    console.error("MongoDB connection failed:", err);
+    console.warn("⚠️ MongoDB offline/paused. Running in offline DB mode.");
   }
 }
 
@@ -128,6 +132,7 @@ const TradeSchema = new mongoose.Schema({
 });
 const UserSchema = new mongoose.Schema({
   username : { type: String, default: "User"},
+  userName : { type: String, default: "" }, // Roblox username (if available)
   userId: { type: String, required: true, unique: true },
   gold: { type: Number, default: 0 },
   gem: { type: Number, default: 0 },
@@ -338,62 +343,70 @@ RaidSchema.methods.updateUserEntries = function (userId) {
   const REGEN_TIME = 5 * 60 * 1000;
   const MAX_ENTRIES = 5;
 
-  const timePassed = now - participant.lastRegen;
-  if (timePassed >= REGEN_TIME && participant.entriesLeft < MAX_ENTRIES) {
-    const amount = Math.floor(timePassed / REGEN_TIME);
-    participant.entriesLeft = Math.min(
-      MAX_ENTRIES,
-      participant.entriesLeft + amount
-    );
+  if (participant.entriesLeft >= MAX_ENTRIES) {
+    return participant.entriesLeft;
+  }
 
-    participant.lastRegen = new Date(now.getTime() - (timePassed % REGEN_TIME));
+  const baseRegen = participant.lastRegen ? new Date(participant.lastRegen) : now;
+  const timePassed = now.getTime() - baseRegen.getTime();
+  if (timePassed >= REGEN_TIME) {
+    const amount = Math.floor(timePassed / REGEN_TIME);
+    const newEntries = Math.min(MAX_ENTRIES, participant.entriesLeft + amount);
+    participant.entriesLeft = newEntries;
+    participant.lastRegen =
+      newEntries === MAX_ENTRIES
+        ? now
+        : new Date(now.getTime() - (timePassed % REGEN_TIME));
   }
   return participant.entriesLeft;
 };
-RaidSchema.methods.updateAllEntries = function () {
+RaidSchema.methods.updateAllEntries = async function () {
   const now = new Date();
   const REGEN_TIME = 5 * 60 * 1000; // 5 mins
   const MAX_ENTRIES = 5;
 
-  let updated = false;
+  const RaidsModel = this.constructor;
 
-  this.participants.forEach((p) => {
-    // 1. If they have LESS than 5 entries, try to regen
+  for (const p of this.participants) {
+    // 1. If they have LESS than 5 entries, try to regen atomically per participant
     if (p.entriesLeft < MAX_ENTRIES) {
-      // Ensure lastRegen exists, fallback to now if missing
-      if (!p.lastRegen) p.lastRegen = now;
-
-      const timePassed = now - new Date(p.lastRegen);
+      const baseRegen = p.lastRegen ? new Date(p.lastRegen) : now;
+      const timePassed = now.getTime() - baseRegen.getTime();
 
       if (timePassed >= REGEN_TIME) {
         const amount = Math.floor(timePassed / REGEN_TIME);
-
-        // Only update if there is actual change
         if (amount > 0) {
-          const newEntries = Math.min(MAX_ENTRIES, p.entriesLeft + amount);
+          const prevEntries = p.entriesLeft;
+          const newEntries = Math.min(MAX_ENTRIES, prevEntries + amount);
+          const delta = newEntries - prevEntries;
+          const newLastRegen =
+            newEntries === MAX_ENTRIES
+              ? now
+              : new Date(now.getTime() - (timePassed % REGEN_TIME));
 
-          // If they hit max, we set the time to NOW (start of idle)
-          // Otherwise, we keep the remainder time for the next point
-          if (newEntries === MAX_ENTRIES) {
-            p.lastRegen = now;
-          } else {
-            p.lastRegen = new Date(now.getTime() - (timePassed % REGEN_TIME));
-          }
+          // Atomic conditional update so concurrent damage/entries are never overwritten
+          await RaidsModel.updateOne(
+            {
+              _id: this._id,
+              participants: {
+                $elemMatch: { userId: p.userId, entriesLeft: prevEntries },
+              },
+            },
+            {
+              $inc: { "participants.$.entriesLeft": delta },
+              $set: { "participants.$.lastRegen": newLastRegen },
+            }
+          );
 
           p.entriesLeft = newEntries;
-          updated = true;
+          p.lastRegen = newLastRegen;
         }
       }
     }
-    // 2. 🛑 IMPORTANT: If they already have 5 entries...
-    else {
-      // DO NOT update p.lastRegen = new Date();
-      // Leaving this block empty means p.lastRegen stays as the OLD time
-      // (the time they effectively became "Idle").
-    }
-  });
+    // 2. If they already have 5 entries, leave p.lastRegen as the idle timestamp
+  }
 
-  return updated ? this.save() : Promise.resolve(this);
+  return this;
 };
 RaidSchema.methods.leaveLobby = async function (userId) {
   const index = this.participants.findIndex((p) => p.userId === userId);
@@ -424,6 +437,14 @@ RaidSchema.methods.takeDamage = function (amount) {
   }
 };
 
+// Audit log for admin-gated commands
+const AuditLogSchema = new mongoose.Schema({
+  actorId: { type: String, required: true },
+  command: { type: String, required: true },
+  details: { type: String, default: "" },
+  timestamp: { type: Date, default: Date.now },
+});
+
 const OresSchema = new mongoose.Schema({
   userId: { type: String, required: true, unique: true },
   ores: [
@@ -443,6 +464,7 @@ const Inventory = mongoose.model("Inventory", InventorySchema, "inventory");
 const SBanner = mongoose.model("SpecificBanner", SpecificBanner, "sbanner");
 const Mobs = mongoose.model("Mobs", EnemySchema, "mobs");
 const Trade = mongoose.model("Trade", TradeSchema, "trades");
+const AuditLog = mongoose.model("AuditLog", AuditLogSchema, "auditlog");
 module.exports = {
   connectDB,
   UserContainer,
@@ -454,4 +476,5 @@ module.exports = {
   Trade,
   Raids,
   Ores,
+  AuditLog,
 };

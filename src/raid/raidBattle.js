@@ -6,6 +6,13 @@ const { generateProgressBar, EMOJIS } = require("../combat/battleManager");
 const { applyStartTurnEffects, applyEndTurnEffects } = require("../combat/effects");
 const { drawRaidCanvas, getBgPoolSize } = require("./raidCanva");
 const { getRarityStars, getNextUid } = require("../functions");
+const {
+  acquirePlayerRaidLock,
+  releasePlayerRaidLock,
+  reserveRaidEntries,
+  refundRaidEntries,
+  applyRaidDamageAtomic,
+} = require("./raidAtomic");
 
 const LOADING_GIF = "https://res.cloudinary.com/pachi/image/upload/v1767026500/Screenshot_2025-12-29_234113_t9vs0s.png";
 const MAX_TURNS = 20; 
@@ -111,10 +118,16 @@ async function handleRaidClear(client, raid, bossName, bossLevel, bossRarity) {
             let inventory = await Inventory.findOne({ userId: p.userId });
             if (!inventory) inventory = new Inventory({ userId: p.userId, items: [] });
 
-            // Currency
-            user.gold += raid.rewards.gold || 0;
+            // Currency (atomic $inc + clear inRaid; fixes user.gems -> user.gem schema mismatch)
+            const goldReward = raid.rewards.gold || 0;
             const gemReward = raid.rewards.gem || 0;
-            if (user.gems !== undefined) user.gems += gemReward; 
+            await UserContainer.updateOne(
+                { userId: p.userId },
+                {
+                    $inc: { gold: goldReward, gem: gemReward },
+                    $set: { inRaid: null }
+                }
+            );
 
             // Tickets
             const ticketReward = raid.rewards.ticket || 0;
@@ -178,8 +191,6 @@ async function handleRaidClear(client, raid, bossName, bossLevel, bossRarity) {
                 cardsText = "No cards dropped.";
             }
 
-            user.inRaid = null;
-            await user.save();
             await inventory.save();
 
             const discordUser = await client.users.fetch(p.userId).catch(() => null);
@@ -191,7 +202,7 @@ async function handleRaidClear(client, raid, bossName, bossLevel, bossRarity) {
                     .setDescription(`You helped defeat the **Lv.${bossLevel} ${bossName}**!\nYour rewards:`)
                     .addFields(
                         { name: "📊 Raid Info", value: `**Level:** ${bossLevel}\n**Stars:** ${getRarityStars(bossRarity)}`, inline: false },
-                        { name: "💰 Currency", value: `+${raid.rewards.gold.toLocaleString()} Gold\n+${gemReward} Gems\n+${ticketReward} Tickets`, inline: true },
+                        { name: "💰 Currency", value: `+${goldReward.toLocaleString()} Gold\n+${gemReward} Gems\n+${ticketReward} Tickets`, inline: true },
                         { name: "🎒 Items", value: itemsText || "None", inline: true },
                         { name: "🎴 Card Drops", value: cardsText, inline: false }
                     )
@@ -214,48 +225,72 @@ async function handleRaidClear(client, raid, bossName, bossLevel, bossRarity) {
 // ==========================================
 async function startRaidBattle(message) {
     const userId = message.author.id;
-    
-    // Validation
-    const user = await UserContainer.findOne({ userId });
-    if (!user || !user.inRaid) return message.reply("⚠️ You are not in a Raid Lobby!");
 
-    const raid = await Raids.findOne({ raidId: user.inRaid });
-    if (!raid) return message.reply("❌ Raid not found.");
-    if (!raid.started) return message.reply("⏳ The Raid has not started yet!");
-
-    const participant = raid.participants.find(p => p.userId === userId);
-    if (!participant) return message.reply("❌ You are not a participant.");
-    if (participant.entriesLeft <= 0) return message.reply("⚠️ You have **0 Entries** left! Wait for refill.");
-
-    // Input Parsing
-    const args = message.content.toLowerCase().split(" ");
-    const inputArg = args[2]; 
-    let entriesToUse = 1;
-
-    if (inputArg === "all") {
-        entriesToUse = participant.entriesLeft;
-    } else if (!isNaN(parseInt(inputArg))) {
-        const num = parseInt(inputArg);
-        if (num > 0) entriesToUse = num;
+    if (!acquirePlayerRaidLock(userId)) {
+        return message.reply("⚠️ You already have a Raid battle in progress!");
     }
 
-    if (entriesToUse > participant.entriesLeft) {
-        return message.reply(`⚠️ You only have **${participant.entriesLeft}** entries left!`);
-    }
-    entriesToUse = Math.min(entriesToUse, 5); 
-
-    const poolSize = getBgPoolSize();
-    const persistentBgIndex = Math.floor(Math.random() * poolSize);
-
-    const loadingEmbed = new EmbedBuilder()
-        .setColor("#FF4500")
-        .setTitle(`⚔️ Assembling Raid Party (x${entriesToUse})...`)
-        .setImage(LOADING_GIF);
-    const battleMsg = await message.reply({ embeds: [loadingEmbed] });
+    let reservedEntries = 0;
+    let reservedRaidId = null;
+    let damageApplied = false;
 
     try {
+        // Validation
+        const user = await UserContainer.findOne({ userId });
+        if (!user || !user.inRaid) return message.reply("⚠️ You are not in a Raid Lobby!");
+
+        // Input Parsing
+        const args = message.content.toLowerCase().split(" ");
+        const inputArg = args[2];
+        let requestedEntries = 1;
+
+        if (inputArg === "all") {
+            requestedEntries = "all";
+        } else if (!isNaN(parseInt(inputArg))) {
+            const num = parseInt(inputArg);
+            if (num > 0) requestedEntries = num;
+        }
+
+        const reservation = await reserveRaidEntries(user.inRaid, userId, requestedEntries);
+        if (!reservation.ok) {
+            switch (reservation.reason) {
+                case "RAID_NOT_FOUND":
+                    return message.reply("❌ Raid not found.");
+                case "RAID_NOT_STARTED":
+                    return message.reply("⏳ The Raid has not started yet!");
+                case "RAID_DEFEATED":
+                    return message.reply("🏆 This Raid Boss has already been defeated!");
+                case "NOT_PARTICIPANT":
+                    return message.reply("❌ You are not a participant.");
+                case "NO_ENTRIES":
+                    return message.reply("⚠️ You have **0 Entries** left! Wait for refill.");
+                case "INSUFFICIENT_ENTRIES":
+                    return message.reply(`⚠️ You only have **${reservation.entriesLeft}** entries left!`);
+                default:
+                    return message.reply("⚠️ Could not reserve raid entries. Please try again.");
+            }
+        }
+
+        const raid = reservation.raid;
+        const entriesToUse = reservation.entriesUsed;
+        reservedEntries = entriesToUse;
+        reservedRaidId = raid.raidId;
+
+        const poolSize = getBgPoolSize();
+        const persistentBgIndex = Math.floor(Math.random() * poolSize);
+
+        const loadingEmbed = new EmbedBuilder()
+            .setColor("#FF4500")
+            .setTitle(`⚔️ Assembling Raid Party (x${entriesToUse})...`)
+            .setImage(LOADING_GIF);
+        const battleMsg = await message.reply({ embeds: [loadingEmbed] });
+
         const teamUids = user.team.filter(u => u !== null);
-        if (teamUids.length === 0) return battleMsg.edit({ content: "⚠️ Your team is empty!", embeds: [] });
+        if (teamUids.length === 0) {
+            await refundRaidEntries(reservedRaidId, userId, reservedEntries);
+            reservedEntries = 0;
+            return battleMsg.edit({ content: "⚠️ Your team is empty!", embeds: [] });
+        }
 
         const cards = await Cards.find({ uid: { $in: teamUids }, ownerId: userId }).populate("masterData");
         
@@ -457,30 +492,21 @@ async function startRaidBattle(message) {
         const cappedDamage = applySoftCap(rawDamage, raid.stats.hp, raid.rarity);
         const totalDamage = cappedDamage * entriesToUse;
 
-        const freshRaid = await Raids.findOne({ raidId: raid.raidId });
-        if (!freshRaid) return message.reply("❌ Error: Raid data not found during save.");
+        const { raid: freshRaid, isKill, alreadyDefeated } = await applyRaidDamageAtomic(
+            raid.raidId,
+            userId,
+            totalDamage
+        );
+        damageApplied = true;
 
-        freshRaid.currentHp = Math.max(0, freshRaid.currentHp - totalDamage);
-        
+        if (alreadyDefeated || !freshRaid) {
+            await refundRaidEntries(reservedRaidId, userId, reservedEntries);
+            reservedEntries = 0;
+            return message.reply("🏆 The Raid Boss was already defeated by another player! Your entries were refunded.");
+        }
+
         const freshParticipant = freshRaid.participants.find(p => p.userId === userId);
-        if (freshParticipant) {
-            freshParticipant.damageDealt += totalDamage;
-            freshParticipant.attempts += entriesToUse;
-            freshParticipant.entriesLeft -= entriesToUse;
-            freshParticipant.lastAttack = new Date(); 
-        }
-
-        let killMsg = "";
-        let isKill = false;
-
-        if (freshRaid.currentHp <= 0 && !freshRaid.isDefeated) {
-            freshRaid.isDefeated = true;
-            isKill = true;
-            killMsg = "\n🏆 **YOU LANDED THE KILLING BLOW!** Raid Boss Defeated!";
-        }
-
-        await freshRaid.save();
-
+        const killMsg = isKill ? "\n🏆 **YOU LANDED THE KILLING BLOW!** Raid Boss Defeated!" : "";
         const runMsg = entriesToUse > 1 ? `\n🔥 **x${entriesToUse} Entries Used**` : "";
 
         const resultEmbed = new EmbedBuilder()
@@ -500,8 +526,13 @@ async function startRaidBattle(message) {
         }
 
     } catch (err) {
+        if (!damageApplied && reservedRaidId && reservedEntries > 0) {
+            await refundRaidEntries(reservedRaidId, userId, reservedEntries).catch(() => {});
+        }
         console.error(err);
         message.reply("❌ Error during Raid Battle.");
+    } finally {
+        releasePlayerRaidLock(userId);
     }
 }
 

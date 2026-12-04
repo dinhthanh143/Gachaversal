@@ -61,9 +61,11 @@ function getSkillDescription(skillData, rarity) {
 }
 
 
-async function getNextUid(userId) {
+async function getNextUid(userId, session = null) {
   // 1. Get all used UIDs for this user, sorted
-  const cards = await Cards.find({ ownerId: userId }).select("uid").sort({ uid: 1 });
+  const query = Cards.find({ ownerId: userId }).select("uid").sort({ uid: 1 });
+  if (session) query.session(session);
+  const cards = await query;
   
   // 2. Iterate to find the first gap
   let expected = 1;

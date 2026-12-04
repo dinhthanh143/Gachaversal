@@ -580,7 +580,6 @@ async function startBattle(message) {
           }
 
           if (target.stats.hp > 0) {
-            // ✅ 1. PRE-ATTACK PHASE (Check Ammo, etc.)
             const preLog = checkPreAttackPassives(actor);
             if (preLog) {
               logs.push(preLog);

@@ -5,3 +5,8 @@
 
 # ===== Node modules =====
 node_modules/
+
+# ===== MCP config (contains real tokens/connection strings once filled in) =====
+.mcp.json
+
+roblox/.rojo-*

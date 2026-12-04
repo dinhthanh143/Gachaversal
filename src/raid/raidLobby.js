@@ -6,6 +6,7 @@ const { getRarityStars } = require("../functions");
 const { generateProgressBar } = require("../combat/battleManager");
 // ✅ Import helpers for Power Level calculation
 const { calculateTeamPower, getUserTotalPower } = require('./raidManager');
+const { joinLobbyAtomic, startRaidAtomic, leaveLobbyAtomic } = require('./raidAtomic');
 
 const DIFF_NAMES = {
   1: "Easy",
@@ -64,29 +65,20 @@ async function joinRaid(message) {
        }
     }
 
-    // 2. Find Raid
-    const raid = await Raids.findOne({ raidId: raidIdInput });
-    
-    if (!raid) return message.reply("❌ Raid not found or expired.");
-    if (raid.started) return message.reply("🔒 Raid has already started.");
-
-    // ✅ 3. Calculate User CP
-    const powerLevel = await getUserTotalPower(userId);
-
-    // 4. Join Schema Method
+    // 4. Atomic Join
+    let raid;
     try {
-      // Pass the calculated CP to the database method
-      await raid.joinLobby(
-          { id: userId, username: message.author.username }, 
-          powerLevel 
+      raid = await joinLobbyAtomic(
+        raidIdInput,
+        { id: userId, username: message.author.username },
+        powerLevel
       );
     } catch (err) {
-      return message.reply(`❌ ${err.message}`); 
+      return message.reply(`❌ ${err.message}`);
     }
 
-    // 5. Save State
-    user.inRaid = raid.raidId; 
-    await user.save();
+    // 5. Save State atomically
+    await UserContainer.updateOne({ userId }, { $set: { inRaid: raid.raidId } });
 
     return message.reply(`✅ **Joined!**\nYou are now in the lobby for Raid **#${raidIdInput}**.`);
   } catch (err) {
@@ -115,12 +107,13 @@ async function raidStart(message) {
 
         if (raid.started) return message.reply("⚠️ Raid has already started!");
 
-        raid.started = true;
-        raid.createdAt = new Date(); // Refresh timer for battle duration
-        await raid.save();
+        const startedRaid = await startRaidAtomic(raid.raidId, userId);
+        if (!startedRaid) {
+            return message.reply("⚠️ Raid has already started or you are not the Raid Leader!");
+        }
 
         // DM Participants
-        raid.participants.forEach(async (p) => {
+        startedRaid.participants.forEach(async (p) => {
             try {
                 const discordUser = await message.client.users.fetch(p.userId);
                 if (discordUser) {
@@ -280,14 +273,9 @@ async function leaveRaid(message) {
 
         if (!user || !user.inRaid) return message.reply("⚠️ You are not in a raid.");
 
-        const raid = await Raids.findOne({ raidId: user.inRaid });
-        
-        if (raid) {
-            await raid.leaveLobby(userId);
-        }
+        await leaveLobbyAtomic(user.inRaid, userId);
 
-        user.inRaid = null;
-        await user.save();
+        await UserContainer.updateOne({ userId }, { $set: { inRaid: null } });
 
         message.reply("✅ You have left the raid.");
     } catch (err) {

@@ -19,6 +19,9 @@ async function startRaidSweeper(client) {
 
     setInterval(async () => {
         try {
+            const mongoose = require("mongoose");
+            if (mongoose.connection.readyState !== 1) return; // Skip if DB is paused/offline
+
             // .lean() makes this MUCH lighter on Discloud's RAM
             const allRaids = await Raids.find({}).lean(); 
             const now = Date.now();

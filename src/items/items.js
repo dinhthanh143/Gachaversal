@@ -1,4 +1,3 @@
-
 module.exports = {
   // cc: {
   //   name: "Characters Chest",
@@ -7,12 +6,13 @@ module.exports = {
   //   type: "Consumable",
   //   currency: "gold",
   // },
+
   rt: {
     name: "Raid Ticket",
     description: "Allows you to participate in raid battles.",
     emoji: "<:raid_ticket:1458395626772627643>",
     type: "Consumable",
-    price : 25000,
+    price: 25000,
     currency: "gold",
   },
   c5: {
@@ -62,7 +62,97 @@ module.exports = {
     currency: "gold",
     xpAmount: 450000,
   },
+  //seals
+  s1: {
+    name: "Basic Seal",
+    description:
+      "A basic seal with a low capture chance that improves as the enemy weakens.",
+    emoji: "🔘",
+    type: "Seal",
+    price: 15000,
+    currency: "gold",
+    chance: 3.0,
+    increment: {
+      perHpLostPercent: 0.0035, // 0.25 / 100
+    },
+  },
 
+  s2: {
+    name: "Refined Seal",
+    description:
+      "An improved seal with a higher capture chance as the enemy loses HP.",
+    emoji: "🔵",
+    type: "Seal",
+    price: 22000,
+    currency: "gold",
+    chance: 4.0,
+    increment: {
+      perHpLostPercent: 0.0045, // +45% at 100% HP lost
+    },
+  },
+
+  s3: {
+    name: "Resonant Seal",
+    description:
+      "Gains increased capture chance when matching the opponent's type.",
+    emoji: "🟣",
+    type: "Seal",
+    price: 32000,
+    currency: "gold",
+    chance: 4.5,
+    increment: {
+      perHpLostPercent: 0.0045,
+    },
+    conditions: {
+      typeMatchBonus: 0.15, // +15% if same type
+    },
+  },
+
+  s4: {
+    name: "Lucky Seal",
+    description:
+      "A rare seal that becomes far more effective as the enemy is weakened.",
+    emoji: "🍀",
+    type: "Seal",
+    price: 35000,
+    currency: "gold",
+    chance: 5.0,
+    increment: {
+      perHpLostPercent: 0.0075, // +75% at 100%
+    },
+  },
+
+  s5: {
+    name: "Bond Seal",
+    description:
+      "Capture chance increases with enemy level and remaining endurance.",
+    emoji: "🔗",
+    type: "Seal",
+    price: 55000,
+    currency: "gold",
+    chance: 4.5,
+    increment: {
+      perHpLostPercent: 0.005, // +60% at 100%
+    },
+    scaling: {
+      perLevelBonus: 0.005,
+    },
+  },
+
+  s6: {
+    name: "Master Seal",
+    description:
+      "A legendary seal that guarantees capture regardless of conditions.",
+    emoji: "🌟",
+    type: "Seal",
+    price: 1500000,
+    currency: "gold",
+    chance: null,
+    increment: null,
+    conditions: {
+      guaranteed: true,
+    },
+  },
 
   // --- Gacha Items ---
   ticket: {
